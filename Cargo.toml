@@ -54,6 +54,15 @@ egui-phosphor = "0.6"
 serde_json = "1"
 ksni = { version = "0.3.3", features = ["blocking"] }
 
+# Motor TUN y conector HTTP (Basic / NTLMv2) para modo Solo Proxy
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio-util = "0.7"
+tun = { version = "0.8", features = ["async"] }
+tun2proxy = { version = "0.8.7", default-features = false }
+ntlmclient = "0.2.0"
+base64 = "0.22"
+libc = "0.2"
+
 [profile.release]
 opt-level = 3
 strip = true

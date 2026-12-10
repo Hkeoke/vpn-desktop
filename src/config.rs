@@ -143,6 +143,9 @@ pub struct ProxyConfig {
     /// Se carga y guarda en el keyring del sistema, no en config.toml.
     #[serde(skip, default)]
     pub password: String,
+    /// Lista opcional de IPs, CIDRs o dominios que deben saltarse el túnel en modo Solo Proxy.
+    #[serde(default)]
+    pub bypass_hosts: String,
 }
 
 impl Default for ProxyConfig {
@@ -155,6 +158,7 @@ impl Default for ProxyConfig {
             auth_method: ProxyAuthMethod::None,
             username: String::new(),
             password: String::new(),
+            bypass_hosts: String::new(),
         }
     }
 }
@@ -229,6 +233,11 @@ impl Default for AppSettings {
 pub struct AppConfig {
     #[serde(default)]
     pub settings: AppSettings,
+
+    /// Si está activo, conecta usando únicamente el proxy seleccionado en modo TUN
+    /// (sin requerir un perfil OpenVPN).
+    #[serde(default)]
+    pub proxy_only_mode: bool,
 
     /// ID del perfil VPN seleccionado actualmente por el usuario.
     /// Se persiste para que la selección sobreviva reinicios de la app.

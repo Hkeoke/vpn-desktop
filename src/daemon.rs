@@ -6,7 +6,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -23,6 +23,25 @@ use crate::ipc::{
 
 const LISTEN_FDS_START: RawFd = 3;
 const MAX_LOG_LINES: usize = 1000;
+
+static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    TERM_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
 
 struct SharedState {
     snapshot: Mutex<SessionSnapshot>,
@@ -149,26 +168,41 @@ impl SharedState {
     }
 }
 
+enum SessionBackend {
+    OpenVpn {
+        child: Child,
+        _runtime_dir: TempDir,
+        _vpn_auth_file: NamedTempFile,
+        _proxy_auth_file: Option<NamedTempFile>,
+    },
+    ProxyTun {
+        handle: crate::proxy_tun::ProxyTunHandle,
+    },
+}
+
 struct SessionRuntime {
-    child: Child,
+    session_id: u64,
+    backend: SessionBackend,
     profile_name: String,
     proxy_name: Option<String>,
     pid: u32,
     started_at_unix_ms: u64,
-    _runtime_dir: TempDir,
-    _vpn_auth_file: NamedTempFile,
-    _proxy_auth_file: Option<NamedTempFile>,
 }
 
 enum ManagerCommand {
     Connect(ConnectRequest),
     Disconnect,
-    ProcessConnected,
-    ProcessReconnecting(String),
-    ProcessExited(Result<()>),
+    Shutdown(Sender<()>),
+    ProcessConnected(u64),
+    ProcessReconnecting(u64, String),
+    ProcessExited(u64, Result<()>),
 }
 
 pub fn run() -> Result<()> {
+    TERM_REQUESTED.store(false, Ordering::SeqCst);
+    install_signal_handlers();
+    crate::proxy_tun::cleanup_stale_network_state();
+
     let shared = Arc::new(SharedState::new());
     let (manager_tx, manager_rx) = unbounded::<ManagerCommand>();
 
@@ -187,9 +221,28 @@ pub fn run() -> Result<()> {
         "vpn-desktopd listo para recibir conexiones",
     );
 
+    {
+        let shutdown_mgr_tx = manager_tx.clone();
+        thread::Builder::new()
+            .name("vpn-desktopd-signals".into())
+            .spawn(move || {
+                while !TERM_REQUESTED.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                let (done_tx, done_rx) = unbounded::<()>();
+                let _ = shutdown_mgr_tx.send(ManagerCommand::Shutdown(done_tx));
+                let _ = done_rx.recv_timeout(Duration::from_secs(6));
+                let _ = UnixStream::connect(DEFAULT_SOCKET_PATH);
+            })
+            .ok();
+    }
+
     let next_client_id = Arc::new(AtomicU64::new(1));
 
     for incoming in listener.incoming() {
+        if TERM_REQUESTED.load(Ordering::SeqCst) {
+            break;
+        }
         match incoming {
             Ok(stream) => {
                 let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
@@ -405,23 +458,28 @@ fn manager_loop(
     manager_tx: Sender<ManagerCommand>,
 ) {
     let mut session: Option<SessionRuntime> = None;
+    let mut next_session_id: u64 = 1;
 
     loop {
         if let Some(runtime) = session.as_mut() {
-            match runtime.child.try_wait() {
-                Ok(Some(status)) => {
-                    let result = if status.success() {
-                        Ok(())
-                    } else {
-                        Err(anyhow!("openvpn terminó con estado {}", status))
-                    };
-                    let _ = manager_tx.send(ManagerCommand::ProcessExited(result));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    let _ = manager_tx.send(ManagerCommand::ProcessExited(Err(anyhow!(
-                        "falló try_wait(): {err}"
-                    ))));
+            let sid = runtime.session_id;
+            if let SessionBackend::OpenVpn { child, .. } = &mut runtime.backend {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let result = if status.success() {
+                            Ok(())
+                        } else {
+                            Err(anyhow!("openvpn terminó con estado {}", status))
+                        };
+                        let _ = manager_tx.send(ManagerCommand::ProcessExited(sid, result));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = manager_tx.send(ManagerCommand::ProcessExited(
+                            sid,
+                            Err(anyhow!("falló try_wait(): {err}")),
+                        ));
+                    }
                 }
             }
         }
@@ -435,45 +493,98 @@ fn manager_loop(
                     );
                     shared.broadcast(ServerMessage::Error(ErrorMessage {
                         code: ErrorCode::Busy,
-                        message: "Ya existe una VPN activa".into(),
+                        message: "Ya existe una sesión activa".into(),
                     }));
                     continue;
                 }
 
-                shared.append_log(
-                    LogStream::Internal,
-                    format!("Iniciando OpenVPN para '{}'", request.profile_name),
-                );
-                shared.set_phase(
-                    VpnPhase::Connecting,
-                    Some(request.profile_name.clone()),
-                    request.proxy.as_ref().map(|p| p.name.clone()),
-                    None,
-                    None,
-                    None,
-                );
+                let sid = next_session_id;
+                next_session_id = next_session_id.wrapping_add(1);
 
-                match spawn_openvpn(&request, Arc::clone(&shared), manager_tx.clone()) {
-                    Ok(runtime) => {
-                        shared.set_phase(
-                            VpnPhase::Connecting,
-                            Some(runtime.profile_name.clone()),
-                            runtime.proxy_name.clone(),
-                            Some(runtime.pid),
-                            Some(runtime.started_at_unix_ms),
-                            None,
-                        );
-                        session = Some(runtime);
-                    }
-                    Err(err) => {
-                        let msg = format!("No se pudo lanzar OpenVPN: {err:#}");
+                if request.proxy_only {
+                    let Some(proxy_cfg) = request.proxy.clone() else {
+                        let msg = "Modo Solo Proxy requiere un proxy seleccionado.".to_string();
                         shared.append_log(LogStream::Internal, msg.clone());
                         shared.set_phase(VpnPhase::Failed, None, None, None, None, Some(msg));
+                        continue;
+                    };
+
+                    shared.append_log(
+                        LogStream::Internal,
+                        format!(
+                            "Iniciando túnel TUN en modo Solo Proxy usando '{}' ({}:{})",
+                            proxy_cfg.name, proxy_cfg.host, proxy_cfg.port
+                        ),
+                    );
+                    shared.set_phase(
+                        VpnPhase::Connecting,
+                        Some(request.profile_name.clone()),
+                        Some(proxy_cfg.name.clone()),
+                        None,
+                        None,
+                        None,
+                    );
+
+                    match spawn_proxy_only_session(
+                        sid,
+                        &request,
+                        proxy_cfg,
+                        Arc::clone(&shared),
+                        manager_tx.clone(),
+                    ) {
+                        Ok(runtime) => {
+                            shared.set_phase(
+                                VpnPhase::Connecting,
+                                Some(runtime.profile_name.clone()),
+                                runtime.proxy_name.clone(),
+                                Some(runtime.pid),
+                                Some(runtime.started_at_unix_ms),
+                                None,
+                            );
+                            session = Some(runtime);
+                        }
+                        Err(err) => {
+                            let msg = format!("No se pudo iniciar modo Solo Proxy: {err:#}");
+                            shared.append_log(LogStream::Internal, msg.clone());
+                            shared.set_phase(VpnPhase::Failed, None, None, None, None, Some(msg));
+                        }
+                    }
+                } else {
+                    shared.append_log(
+                        LogStream::Internal,
+                        format!("Iniciando OpenVPN para '{}'", request.profile_name),
+                    );
+                    shared.set_phase(
+                        VpnPhase::Connecting,
+                        Some(request.profile_name.clone()),
+                        request.proxy.as_ref().map(|p| p.name.clone()),
+                        None,
+                        None,
+                        None,
+                    );
+
+                    match spawn_openvpn(sid, &request, Arc::clone(&shared), manager_tx.clone()) {
+                        Ok(runtime) => {
+                            shared.set_phase(
+                                VpnPhase::Connecting,
+                                Some(runtime.profile_name.clone()),
+                                runtime.proxy_name.clone(),
+                                Some(runtime.pid),
+                                Some(runtime.started_at_unix_ms),
+                                None,
+                            );
+                            session = Some(runtime);
+                        }
+                        Err(err) => {
+                            let msg = format!("No se pudo lanzar OpenVPN: {err:#}");
+                            shared.append_log(LogStream::Internal, msg.clone());
+                            shared.set_phase(VpnPhase::Failed, None, None, None, None, Some(msg));
+                        }
                     }
                 }
             }
             Ok(ManagerCommand::Disconnect) => {
-                if let Some(mut runtime) = session.take() {
+                if let Some(runtime) = session.take() {
                     shared.append_log(LogStream::Internal, "Solicitando desconexión");
                     shared.set_phase(
                         VpnPhase::Disconnecting,
@@ -484,72 +595,126 @@ fn manager_loop(
                         None,
                     );
 
-                    let stop_result =
-                        stop_openvpn(&mut runtime.child, runtime.pid, Arc::clone(&shared));
-
-                    match stop_result {
-                        Ok(()) => {
-                            shared.append_log(LogStream::Internal, "VPN desconectada");
-                            shared.set_phase(VpnPhase::Idle, None, None, None, None, None);
+                    match runtime.backend {
+                        SessionBackend::OpenVpn { mut child, .. } => {
+                            match stop_openvpn(&mut child, runtime.pid, Arc::clone(&shared)) {
+                                Ok(()) => {
+                                    shared.append_log(LogStream::Internal, "VPN desconectada");
+                                    shared.set_phase(VpnPhase::Idle, None, None, None, None, None);
+                                }
+                                Err(err) => {
+                                    let msg = format!("Error al detener OpenVPN: {err:#}");
+                                    shared.append_log(LogStream::Internal, msg.clone());
+                                    shared.set_phase(
+                                        VpnPhase::Failed,
+                                        Some(runtime.profile_name),
+                                        runtime.proxy_name,
+                                        None,
+                                        None,
+                                        Some(msg),
+                                    );
+                                }
+                            }
                         }
-                        Err(err) => {
-                            let msg = format!("Error al detener OpenVPN: {err:#}");
-                            shared.append_log(LogStream::Internal, msg.clone());
-                            shared.set_phase(
-                                VpnPhase::Failed,
-                                Some(runtime.profile_name),
-                                runtime.proxy_name,
-                                None,
-                                None,
-                                Some(msg),
-                            );
+                        SessionBackend::ProxyTun { mut handle } => {
+                            let shared_for_log = Arc::clone(&shared);
+                            let log_cb: crate::proxy_tun::LogCallback =
+                                Arc::new(move |stream, line| {
+                                    shared_for_log.append_log(stream, line);
+                                });
+                            handle.stop(&log_cb);
+                            shared.append_log(LogStream::Internal, "Modo Solo Proxy desconectado");
+                            shared.set_phase(VpnPhase::Idle, None, None, None, None, None);
                         }
                     }
                 } else {
-                    shared.append_log(LogStream::Internal, "No hay VPN activa");
+                    shared.append_log(LogStream::Internal, "No hay sesión activa");
                     shared.broadcast(ServerMessage::Snapshot(shared.snapshot()));
                 }
             }
-            Ok(ManagerCommand::ProcessConnected) => {
-                if let Some(runtime) = session.as_ref() {
-                    shared.set_phase(
-                        VpnPhase::Connected,
-                        Some(runtime.profile_name.clone()),
-                        runtime.proxy_name.clone(),
-                        Some(runtime.pid),
-                        Some(runtime.started_at_unix_ms),
-                        None,
-                    );
-                }
-            }
-            Ok(ManagerCommand::ProcessReconnecting(reason)) => {
-                if let Some(runtime) = session.as_ref() {
+            Ok(ManagerCommand::Shutdown(done_tx)) => {
+                if let Some(runtime) = session.take() {
                     shared.append_log(
                         LogStream::Internal,
-                        format!("OpenVPN en proceso de reconexión ({reason}). Actualizando estado..."),
+                        "Deteniendo sesión activa por cierre del servicio...",
                     );
-                    shared.set_phase(
-                        VpnPhase::Connecting,
-                        Some(runtime.profile_name.clone()),
-                        runtime.proxy_name.clone(),
-                        Some(runtime.pid),
-                        Some(runtime.started_at_unix_ms),
-                        None,
-                    );
+                    match runtime.backend {
+                        SessionBackend::OpenVpn { mut child, .. } => {
+                            let _ = stop_openvpn(&mut child, runtime.pid, Arc::clone(&shared));
+                        }
+                        SessionBackend::ProxyTun { mut handle } => {
+                            let shared_for_log = Arc::clone(&shared);
+                            let log_cb: crate::proxy_tun::LogCallback =
+                                Arc::new(move |stream, line| {
+                                    shared_for_log.append_log(stream, line);
+                                });
+                            handle.stop(&log_cb);
+                        }
+                    }
+                    shared.set_phase(VpnPhase::Idle, None, None, None, None, None);
+                }
+                let _ = done_tx.send(());
+                break;
+            }
+            Ok(ManagerCommand::ProcessConnected(sid)) => {
+                if let Some(runtime) = session.as_ref() {
+                    if runtime.session_id == sid {
+                        shared.set_phase(
+                            VpnPhase::Connected,
+                            Some(runtime.profile_name.clone()),
+                            runtime.proxy_name.clone(),
+                            Some(runtime.pid),
+                            Some(runtime.started_at_unix_ms),
+                            None,
+                        );
+                    }
                 }
             }
-            Ok(ManagerCommand::ProcessExited(result)) => {
+            Ok(ManagerCommand::ProcessReconnecting(sid, reason)) => {
+                if let Some(runtime) = session.as_ref() {
+                    if runtime.session_id == sid {
+                        shared.append_log(
+                            LogStream::Internal,
+                            format!(
+                                "OpenVPN en proceso de reconexión ({reason}). Actualizando estado..."
+                            ),
+                        );
+                        shared.set_phase(
+                            VpnPhase::Connecting,
+                            Some(runtime.profile_name.clone()),
+                            runtime.proxy_name.clone(),
+                            Some(runtime.pid),
+                            Some(runtime.started_at_unix_ms),
+                            None,
+                        );
+                    }
+                }
+            }
+            Ok(ManagerCommand::ProcessExited(sid, result)) => {
+                if session.as_ref().map(|s| s.session_id) != Some(sid) {
+                    continue;
+                }
+                let is_proxy_tun = session
+                    .as_ref()
+                    .map(|s| matches!(s.backend, SessionBackend::ProxyTun { .. }))
+                    .unwrap_or(false);
+                let label = if is_proxy_tun {
+                    "Modo Solo Proxy"
+                } else {
+                    "OpenVPN"
+                };
                 let profile_name = session.as_ref().map(|s| s.profile_name.clone());
                 let proxy_name = session.as_ref().and_then(|s| s.proxy_name.clone());
                 session = None;
 
                 match result {
                     Ok(()) => {
-                        shared.append_log(LogStream::Internal, "OpenVPN terminó correctamente");
+                        shared
+                            .append_log(LogStream::Internal, format!("{label} terminó correctamente"));
                         shared.set_phase(VpnPhase::Idle, None, None, None, None, None);
                     }
                     Err(err) => {
-                        let msg = format!("OpenVPN terminó con error: {err:#}");
+                        let msg = format!("{label} terminó con error: {err:#}");
                         shared.append_log(LogStream::Internal, msg.clone());
                         shared.set_phase(
                             VpnPhase::Failed,
@@ -564,25 +729,6 @@ fn manager_loop(
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        }
-
-        if let Some(runtime) = session.as_mut() {
-            match runtime.child.try_wait() {
-                Ok(Some(status)) => {
-                    let result = if status.success() {
-                        Ok(())
-                    } else {
-                        Err(anyhow!("openvpn terminó con estado {}", status))
-                    };
-                    let _ = manager_tx.send(ManagerCommand::ProcessExited(result));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    let _ = manager_tx.send(ManagerCommand::ProcessExited(Err(anyhow!(
-                        "falló try_wait(): {err}"
-                    ))));
-                }
-            }
         }
     }
 }
@@ -739,6 +885,20 @@ fn collect_helper_health_report() -> HelperHealthReport {
             details: Some(systemd_summary),
         },
         HelperHealthItem {
+            key: "tun_device".to_string(),
+            status: if Path::new("/dev/net/tun").exists() {
+                HealthStatus::Ok
+            } else {
+                HealthStatus::Warn
+            },
+            summary: if Path::new("/dev/net/tun").exists() {
+                "Dispositivo /dev/net/tun disponible para VPN y modo Solo Proxy.".to_string()
+            } else {
+                "No se encontró /dev/net/tun.".to_string()
+            },
+            details: Some("/dev/net/tun".to_string()),
+        },
+        HelperHealthItem {
             key: "helper_binary".to_string(),
             status: HealthStatus::Ok,
             summary: "Ruta del binario actual del helper.".to_string(),
@@ -774,7 +934,53 @@ fn systemd_unit_is_enabled(unit: &str) -> Option<bool> {
         .map(|status| status.success())
 }
 
+fn spawn_proxy_only_session(
+    session_id: u64,
+    request: &ConnectRequest,
+    proxy: crate::ipc::ProxyRuntime,
+    shared: Arc<SharedState>,
+    manager_tx: Sender<ManagerCommand>,
+) -> Result<SessionRuntime> {
+    let proxy_name = Some(proxy.name.clone());
+    let profile_name = request.profile_name.clone();
+    let started_at_unix_ms = crate::ipc::unix_time_ms_now();
+    let pid = std::process::id();
+
+    let log_shared = Arc::clone(&shared);
+    let log_cb: crate::proxy_tun::LogCallback = Arc::new(move |stream, line| {
+        log_shared.append_log(stream, line);
+    });
+
+    let connected_tx = manager_tx.clone();
+    let on_connected: crate::proxy_tun::ConnectedCallback = Box::new(move || {
+        let _ = connected_tx.send(ManagerCommand::ProcessConnected(session_id));
+    });
+
+    let exit_tx = manager_tx;
+    let on_exit: crate::proxy_tun::ExitCallback = Box::new(move |result| {
+        let _ = exit_tx.send(ManagerCommand::ProcessExited(session_id, result));
+    });
+
+    let handle = crate::proxy_tun::spawn_proxy_tun(
+        proxy,
+        request.bypass_hosts.clone(),
+        log_cb,
+        on_connected,
+        on_exit,
+    )?;
+
+    Ok(SessionRuntime {
+        session_id,
+        backend: SessionBackend::ProxyTun { handle },
+        profile_name,
+        proxy_name,
+        pid,
+        started_at_unix_ms,
+    })
+}
+
 fn spawn_openvpn(
+    session_id: u64,
     request: &ConnectRequest,
     shared: Arc<SharedState>,
     manager_tx: Sender<ManagerCommand>,
@@ -864,9 +1070,10 @@ fn spawn_openvpn(
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().flatten() {
                     if line.contains("Initialization Sequence Completed") {
-                        let _ = manager_tx.send(ManagerCommand::ProcessConnected);
+                        let _ = manager_tx.send(ManagerCommand::ProcessConnected(session_id));
                     } else if is_reconnecting_line(&line) {
                         let _ = manager_tx.send(ManagerCommand::ProcessReconnecting(
+                            session_id,
                             extract_reconnecting_reason(&line),
                         ));
                     }
@@ -890,14 +1097,17 @@ fn spawn_openvpn(
     }
 
     Ok(SessionRuntime {
-        child,
+        session_id,
+        backend: SessionBackend::OpenVpn {
+            child,
+            _runtime_dir: runtime_dir,
+            _vpn_auth_file: vpn_auth_file,
+            _proxy_auth_file: proxy_auth_file,
+        },
         profile_name,
         proxy_name,
         pid,
         started_at_unix_ms,
-        _runtime_dir: runtime_dir,
-        _vpn_auth_file: vpn_auth_file,
-        _proxy_auth_file: proxy_auth_file,
     })
 }
 

@@ -186,7 +186,7 @@ pub enum VpnEvent {
 
 enum WorkerCmd {
     Connect {
-        profile: VpnProfile,
+        profile: Option<VpnProfile>,
         proxy: Option<ProxyConfig>,
     },
     Disconnect,
@@ -211,7 +211,7 @@ impl VpnManager {
         Self { cmd_tx, event_rx }
     }
 
-    pub fn connect(&self, profile: VpnProfile, proxy: Option<ProxyConfig>) {
+    pub fn connect(&self, profile: Option<VpnProfile>, proxy: Option<ProxyConfig>) {
         let _ = self.cmd_tx.send(WorkerCmd::Connect { profile, proxy });
     }
 
@@ -364,12 +364,13 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, event_tx: Sender<VpnEvent>) {
 }
 
 fn build_connect_request(
-    profile: VpnProfile,
+    profile: Option<VpnProfile>,
     proxy: Option<ProxyConfig>,
 ) -> Result<ConnectRequest, String> {
-    if let Err(err) = profile.validate() {
-        return Err(err);
-    }
+    let proxy_bypass_raw = proxy
+        .as_ref()
+        .map(|p| p.bypass_hosts.clone())
+        .unwrap_or_default();
 
     let proxy_runtime = match proxy {
         Some(proxy_cfg) => {
@@ -389,19 +390,51 @@ fn build_connect_request(
         None => None,
     };
 
-    Ok(ConnectRequest {
-        profile_name: profile.name,
-        config_path: std::path::PathBuf::from(profile.config_file),
-        username: profile.username,
-        password: profile.password,
-        proxy: proxy_runtime,
-        use_update_resolv_conf: profile.use_update_resolv_conf,
-        bypass_hosts: profile.bypass_hosts
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    })
+    match profile {
+        Some(profile) => {
+            if let Err(err) = profile.validate() {
+                return Err(err);
+            }
+
+            Ok(ConnectRequest {
+                profile_name: profile.name,
+                config_path: std::path::PathBuf::from(profile.config_file),
+                username: profile.username,
+                password: profile.password,
+                proxy: proxy_runtime,
+                use_update_resolv_conf: profile.use_update_resolv_conf,
+                bypass_hosts: profile
+                    .bypass_hosts
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                proxy_only: false,
+            })
+        }
+        None => {
+            if proxy_runtime.is_none() {
+                return Err(
+                    "Debes seleccionar un proxy para conectar en modo Solo Proxy.".into(),
+                );
+            }
+
+            Ok(ConnectRequest {
+                profile_name: "Solo Proxy".to_string(),
+                config_path: std::path::PathBuf::new(),
+                username: String::new(),
+                password: String::new(),
+                proxy: proxy_runtime,
+                use_update_resolv_conf: false,
+                bypass_hosts: proxy_bypass_raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                proxy_only: true,
+            })
+        }
+    }
 }
 
 fn map_proxy_auth_method(method: &ProxyAuthMethod) -> IpcProxyAuthMethod {

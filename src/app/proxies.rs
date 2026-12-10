@@ -291,9 +291,14 @@ fn render_proxy_form(ui: &mut Ui, mut form: ProxyConfig, is_new: bool) -> FormAc
                 ui.add_space(6.0);
 
                 field_label(ui, "Usuario proxy");
+                let user_hint = if form.auth_method == ProxyAuthMethod::Ntlm {
+                    r"DOMINIO\usuario o usuario@dominio"
+                } else {
+                    "usuario"
+                };
                 ui.add(
                     egui::TextEdit::singleline(&mut form.username)
-                        .hint_text("usuario")
+                        .hint_text(user_hint)
                         .desired_width(ui.available_width()),
                 );
 
@@ -307,6 +312,15 @@ fn render_proxy_form(ui: &mut Ui, mut form: ProxyConfig, is_new: bool) -> FormAc
                         .desired_width(ui.available_width()),
                 );
             }
+
+            ui.add_space(6.0);
+
+            field_label(ui, "Excluir en modo Solo Proxy (IPs o dominios por comas)");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.bypass_hosts)
+                    .hint_text("Opcional (las redes LAN ya se excluyen automáticamente)")
+                    .desired_width(ui.available_width()),
+            );
 
             ui.add_space(8.0);
             ui.separator();

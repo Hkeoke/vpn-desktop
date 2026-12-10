@@ -41,42 +41,66 @@ impl App {
                 ui.add_space(6.0);
 
                 compact_label(ui, "Perfil VPN");
-                if self.config.vpn_profiles.is_empty() {
-                    ui.colored_label(
-                        Color32::from_rgb(232, 182, 75),
-                        "No hay perfiles disponibles. Crea uno en “Perfiles VPN”.",
-                    );
-                } else {
+                {
+                    let prev_proxy_only = self.proxy_only_mode;
                     let prev_profile = self.selected_profile_id.clone();
 
-                    let current_name = self
-                        .selected_profile_id
-                        .as_deref()
-                        .and_then(|id| self.config.find_profile(id))
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("Seleccionar perfil");
+                    let current_name = if self.proxy_only_mode {
+                        "Sin VPN (Solo Proxy)"
+                    } else {
+                        self.selected_profile_id
+                            .as_deref()
+                            .and_then(|id| self.config.find_profile(id))
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Seleccionar perfil")
+                    };
 
                     egui::ComboBox::from_id_source("combo_profile")
                         .width(ui.available_width().max(120.0))
                         .selected_text(current_name)
                         .show_ui(ui, |ui| {
-                            for profile in &self.config.vpn_profiles {
-                                ui.selectable_value(
-                                    &mut self.selected_profile_id,
-                                    Some(profile.id.clone()),
-                                    &profile.name,
-                                );
+                            if ui
+                                .selectable_label(self.proxy_only_mode, "Sin VPN (Solo Proxy)")
+                                .clicked()
+                            {
+                                self.proxy_only_mode = true;
+                                if self.selected_proxy_id.is_none() {
+                                    self.selected_proxy_id =
+                                        self.config.proxy_configs.first().map(|p| p.id.clone());
+                                }
+                            }
+
+                            if !self.config.vpn_profiles.is_empty() {
+                                ui.separator();
+                                for profile in &self.config.vpn_profiles {
+                                    let is_selected = !self.proxy_only_mode
+                                        && self.selected_profile_id.as_deref()
+                                            == Some(profile.id.as_str());
+                                    if ui.selectable_label(is_selected, &profile.name).clicked() {
+                                        self.proxy_only_mode = false;
+                                        self.selected_profile_id = Some(profile.id.clone());
+                                    }
+                                }
                             }
                         });
 
-                    if self.selected_profile_id != prev_profile {
+                    if self.proxy_only_mode != prev_proxy_only
+                        || self.selected_profile_id != prev_profile
+                    {
                         self.save_config();
                     }
                 }
 
                 ui.add_space(8.0);
 
-                compact_label(ui, "Proxy");
+                compact_label(
+                    ui,
+                    if self.proxy_only_mode {
+                        "Proxy HTTP (Modo TUN para toda la PC)"
+                    } else {
+                        "Proxy"
+                    },
+                );
                 let prev_proxy = self.selected_proxy_id.clone();
 
                 let current_proxy_name = self
@@ -84,13 +108,19 @@ impl App {
                     .as_deref()
                     .and_then(|id| self.config.find_proxy(id))
                     .map(|p| p.name.as_str())
-                    .unwrap_or("Sin proxy");
+                    .unwrap_or(if self.proxy_only_mode {
+                        "Seleccionar proxy"
+                    } else {
+                        "Sin proxy"
+                    });
 
                 egui::ComboBox::from_id_source("combo_proxy")
                     .width(ui.available_width().max(120.0))
                     .selected_text(current_proxy_name)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.selected_proxy_id, None, "Sin proxy");
+                        if !self.proxy_only_mode {
+                            ui.selectable_value(&mut self.selected_proxy_id, None, "Sin proxy");
+                        }
 
                         for proxy in &self.config.proxy_configs {
                             ui.selectable_value(
@@ -104,6 +134,24 @@ impl App {
                 if self.selected_proxy_id != prev_proxy {
                     self.save_config();
                 }
+
+                if self.proxy_only_mode {
+                    ui.add_space(6.0);
+                    if self.config.proxy_configs.is_empty() {
+                        ui.colored_label(
+                            Color32::from_rgb(232, 182, 75),
+                            "No hay proxies configurados. Crea uno en la pestaña “Proxies”.",
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Crea una interfaz virtual TUN con DNS virtual para dar internet a toda la PC sin OpenVPN.",
+                            )
+                            .size(11.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
+                }
             });
     }
 
@@ -113,7 +161,17 @@ impl App {
         let is_connecting_first = self.vpn_status == VpnStatus::Connecting && self.reconnect_attempt == 0;
         let is_connected = self.vpn_status == VpnStatus::Connected;
         let is_active = self.vpn_status.is_active() || is_waiting_reconnect;
-        let has_profile = self.selected_profile_id.is_some();
+        let has_valid_target = if self.proxy_only_mode {
+            self.selected_proxy_id
+                .as_deref()
+                .and_then(|id| self.config.find_proxy(id))
+                .is_some()
+        } else {
+            self.selected_profile_id
+                .as_deref()
+                .and_then(|id| self.config.find_profile(id))
+                .is_some()
+        };
 
         let (button_text, button_fill, button_stroke) = if is_waiting_reconnect || is_reconnecting_active {
             (
@@ -146,7 +204,7 @@ impl App {
 
             if ui
                 .add_enabled(
-                    has_profile,
+                    has_valid_target || is_active,
                     egui::Button::new(
                         RichText::new(button_text)
                             .size(14.0)
@@ -167,12 +225,26 @@ impl App {
             }
         });
 
-        if !has_profile && !self.config.vpn_profiles.is_empty() {
+        if !has_valid_target && !is_active {
             ui.add_space(6.0);
-            ui.colored_label(
-                Color32::from_rgb(232, 182, 75),
-                "Selecciona un perfil VPN para continuar.",
-            );
+            if self.proxy_only_mode {
+                if !self.config.proxy_configs.is_empty() {
+                    ui.colored_label(
+                        Color32::from_rgb(232, 182, 75),
+                        "Selecciona un proxy HTTP para continuar.",
+                    );
+                }
+            } else if !self.config.vpn_profiles.is_empty() {
+                ui.colored_label(
+                    Color32::from_rgb(232, 182, 75),
+                    "Selecciona un perfil VPN para continuar.",
+                );
+            } else {
+                ui.colored_label(
+                    Color32::from_rgb(232, 182, 75),
+                    "Crea un perfil VPN o cambia a “Sin VPN (Solo Proxy)”.",
+                );
+            }
         }
     }
 
@@ -233,6 +305,32 @@ impl App {
     }
 
     pub(crate) fn do_connect(&mut self) {
+        let proxy = self
+            .selected_proxy_id
+            .as_deref()
+            .and_then(|id| self.config.find_proxy(id))
+            .cloned();
+
+        if self.proxy_only_mode {
+            let Some(selected_proxy) = proxy else {
+                self.notify_error("Selecciona un proxy para usar el modo Solo Proxy.");
+                return;
+            };
+
+            if let Err(err) = selected_proxy.validate() {
+                self.notify_error(err);
+                return;
+            };
+
+            self.user_wants_connected = true;
+            self.auto_reconnect_at = None;
+            self.last_disconnect_reason = None;
+
+            self.logs.clear();
+            self.vpn.connect(None, Some(selected_proxy));
+            return;
+        }
+
         let profile_id = match &self.selected_profile_id {
             Some(id) => id.clone(),
             None => return,
@@ -251,12 +349,6 @@ impl App {
             return;
         }
 
-        let proxy = self
-            .selected_proxy_id
-            .as_deref()
-            .and_then(|id| self.config.find_proxy(id))
-            .cloned();
-
         if let Some(selected_proxy) = &proxy {
             if let Err(err) = selected_proxy.validate() {
                 self.notify_error(err);
@@ -269,7 +361,7 @@ impl App {
         self.last_disconnect_reason = None;
 
         self.logs.clear();
-        self.vpn.connect(profile, proxy);
+        self.vpn.connect(Some(profile), proxy);
     }
 }
 

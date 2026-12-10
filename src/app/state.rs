@@ -30,6 +30,7 @@ pub struct App {
     pub config: AppConfig,
     pub vpn: VpnManager,
     pub current_tab: Tab,
+    pub proxy_only_mode: bool,
     pub selected_profile_id: Option<String>,
     pub selected_proxy_id: Option<String>,
     pub vpn_status: VpnStatus,
@@ -78,10 +79,14 @@ impl App {
             .map(|id| id.to_string())
             .or_else(|| config.proxy_configs.first().map(|p| p.id.clone()));
 
+        let proxy_only_mode = config.proxy_only_mode
+            || (selected_profile_id.is_none() && selected_proxy_id.is_some());
+
         Self {
             config,
             vpn: VpnManager::new(),
             current_tab: Tab::Connect,
+            proxy_only_mode,
             selected_profile_id,
             selected_proxy_id,
             vpn_status: VpnStatus::Disconnected,
@@ -104,6 +109,7 @@ impl App {
 
     /// Sincroniza las selecciones del runtime con AppConfig y guarda en disco.
     pub fn save_config(&mut self) {
+        self.config.proxy_only_mode = self.proxy_only_mode;
         self.config.selected_profile_id = self.selected_profile_id.clone();
         self.config.selected_proxy_id = self.selected_proxy_id.clone();
 
@@ -159,6 +165,8 @@ impl App {
                             let lower = err.to_ascii_lowercase();
                             let is_auth_failure = lower.contains("auth_failed")
                                 || lower.contains("authentication failed")
+                                || lower.contains("autenticación fallida")
+                                || lower.contains("http 407")
                                 || lower.contains("contraseña")
                                 || lower.contains("credencial");
 
@@ -167,7 +175,7 @@ impl App {
                                 self.auto_reconnect_at = None;
                                 self.reconnect_attempt = 0;
                                 self.notify_error(
-                                    "Fallo de autenticación en la VPN. Revisa tus credenciales.",
+                                    "Fallo de autenticación. Revisa tus credenciales de VPN o proxy.",
                                 );
                             } else if self.user_wants_connected
                                 && self.config.settings.auto_reconnect

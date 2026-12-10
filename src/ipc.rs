@@ -14,6 +14,8 @@ pub struct ConnectRequest {
     pub proxy: Option<ProxyRuntime>,
     pub use_update_resolv_conf: bool,
     pub bypass_hosts: Vec<String>,
+    #[serde(default)]
+    pub proxy_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
