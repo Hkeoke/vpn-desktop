@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
 set -eu
+umask 022
 
 APP_NAME="vpn-desktop"
 HELPER_NAME="vpn-desktopd"
@@ -290,6 +291,7 @@ copy_payload() {
 
 build_deb() {
     need_cmd dpkg-deb
+    find "$STAGING_DIR" -type d -exec chmod 0755 {} +
     log "construyendo paquete .deb"
     dpkg-deb --build --root-owner-group "$STAGING_DIR" "$PACKAGE_FILE"
 }
